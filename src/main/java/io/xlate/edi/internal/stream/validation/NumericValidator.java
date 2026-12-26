@@ -36,9 +36,16 @@ class NumericValidator extends ElementValidator {
     @Override
     void format(Dialect dialect, EDISimpleType element, CharSequence value, StringBuilder result) {
         int length = validate(dialect, value);
+
+        if (length == 0) {
+            // Padding a value without digits (e.g. only a sign) would make it a valid zero
+            result.append(value);
+            return;
+        }
+
         int start = 0;
 
-        if (length >= 0 && value.length() > 0 && value.charAt(0) == '-') {
+        if (length > 0 && value.charAt(0) == '-') {
             result.append('-');
             start = 1;
         }

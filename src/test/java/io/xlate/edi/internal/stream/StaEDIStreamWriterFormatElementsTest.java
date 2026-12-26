@@ -12,6 +12,8 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
+import javax.xml.stream.XMLStreamWriter;
+
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -19,6 +21,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 
 import io.xlate.edi.schema.Schema;
 import io.xlate.edi.schema.SchemaFactory;
+import io.xlate.edi.stream.EDINamespaces;
 import io.xlate.edi.stream.EDIOutputFactory;
 import io.xlate.edi.stream.EDIStreamConstants.Standards;
 import io.xlate.edi.stream.EDIStreamException;
@@ -133,5 +136,244 @@ class StaEDIStreamWriterFormatElementsTest {
 
         assertEquals(Collections.emptyList(), errors);
         assertEquals("S01*" + expected, stream.toString().split("~")[3]);
+    }
+
+    static final String STREAMED_SCHEMA = "<schema xmlns=\"http://xlate.io/EDISchema/v4\">"
+            + "<transaction><sequence><segment type=\"S01\"/></sequence></transaction>"
+            + "%s"
+            + "<elementType name=\"E001\" base=\"string\" minLength=\"5\" maxLength=\"5\">"
+            + "<version minVersion=\"X.005000\" minLength=\"2\" maxLength=\"6\"/>"
+            + "</elementType>"
+            + "<elementType name=\"E002\" base=\"numeric\" minLength=\"4\" maxLength=\"6\"/>"
+            + "<compositeType name=\"C001\"><sequence><element type=\"E001\"/><element type=\"E002\"/></sequence></compositeType>"
+            + "<segmentType name=\"S01\"><sequence><element type=\"E001\"/><element type=\"E002\" maxOccurs=\"3\"/>"
+            + "<composite type=\"C001\"/></sequence></segmentType>"
+            + "</schema>";
+
+    static final String IMPLEMENTATION = "<implementation><sequence><segment type=\"S01\"><sequence>"
+            + "<element position=\"1\"/><element position=\"2\"/><composite position=\"3\"/>"
+            + "</sequence></segment></sequence></implementation>";
+
+    EDIStreamWriter startTransaction(String implementation) throws Exception {
+        String schema = String.format(STREAMED_SCHEMA, implementation);
+        EDIStreamWriter writer = startInterchange();
+        writer.setTransactionSchema(SchemaFactory.newFactory()
+                .createSchema(new ByteArrayInputStream(schema.getBytes(StandardCharsets.UTF_8))));
+        write(writer, "ISA", "00", "          ", "00", "          ", "ZZ", "SENDER         ", "ZZ", "RECEIVER       ",
+              "200301", "1430", "^", "00501", "000000001", "0", "P", ":");
+        write(writer, "GS", "FA", "SENDER", "RECEIVER", "20200301", "1430", "1", "X", "005010");
+        write(writer, "ST", "000", "0001");
+        return writer;
+    }
+
+    String lastSegment(EDIStreamWriter writer) throws EDIStreamException {
+        writer.flush();
+        String output = stream.toString();
+        return output.substring(output.indexOf("S01"));
+    }
+
+    @Test
+    void testStreamedValuesPadded() throws Exception {
+        reportErrors();
+        EDIStreamWriter writer = startTransaction("");
+        writer.writeStartSegment("S01");
+        writer.writeStartElement().writeElementData("A").endElement();
+        writer.writeStartElement().writeElementData("-").writeElementData(new char[] { 'x', '1', '2' }, 1, 3).endElement();
+        writer.writeRepeatElement().writeElementData("3").endElement();
+        writer.writeStartElement();
+        writer.startComponent().writeElementData("B").endComponent();
+        writer.startComponent().writeElementData("7").endComponent();
+        writer.endElement();
+        writer.writeEndSegment();
+
+        assertEquals("S01*A *-0012^0003*B :0007~", lastSegment(writer));
+        assertEquals(Collections.emptyList(), errors);
+    }
+
+    @Test
+    void testStreamedValuesPaddedWithTruncation() throws Exception {
+        factory.setProperty(EDIOutputFactory.TRUNCATE_EMPTY_ELEMENTS, true);
+        reportErrors();
+        EDIStreamWriter writer = startTransaction("");
+        writer.writeStartSegment("S01");
+        writer.writeStartElement().endElement();
+        writer.writeStartElement().writeElementData("").endElement();
+        writer.writeStartElement();
+        writer.startComponent().endComponent();
+        writer.startComponent().writeElementData("7").endComponent();
+        writer.endElement();
+        writer.writeEndSegment();
+
+        assertEquals("S01***:0007~", lastSegment(writer));
+        assertEquals(Collections.emptyList(), errors);
+    }
+
+    @Test
+    void testStreamedValuesWrittenWhenNotEnded() throws Exception {
+        reportErrors();
+        EDIStreamWriter writer = startTransaction("");
+        writer.writeStartSegment("S01");
+        writer.writeElement("AB");
+        writer.writeStartElement().writeElementData("1"); // Ended by the repeat
+        writer.writeRepeatElement().writeElementData("2").endElement();
+        writer.writeStartElement();
+        writer.writeComponent("AB");
+        writer.startComponent().writeElementData("7"); // Ended by the element
+        writer.endElement();
+        writer.writeEndSegment();
+        assertEquals("S01*AB*0001^0002*AB:0007~", lastSegment(writer));
+
+        stream.reset();
+        writer.writeStartSegment("S01");
+        writer.writeStartElement().writeElementData("A"); // Ended by the segment
+        writer.writeEndSegment();
+        assertEquals("S01*A ~", lastSegment(writer));
+    }
+
+    @Test
+    void testStreamedInvalidValuesReported() throws Exception {
+        reportErrors();
+        EDIStreamWriter writer = startTransaction("");
+        writer.writeStartSegment("S01");
+        writer.writeStartElement().writeElementData("TOO-LONG").endElement();
+        writer.writeStartElement().writeElementData("X").endElement();
+        writer.writeEmptyElement();
+        writer.writeStartElement().writeElementData("EXTRA").endElement();
+        writer.writeEndSegment();
+
+        assertEquals("S01*TOO-LONG*000X**EXTRA~", lastSegment(writer));
+        assertEquals(Arrays.asList("S011 DATA_ELEMENT_TOO_LONG TOO-LONG",
+                                   "S012 INVALID_CHARACTER_DATA 000X",
+                                   "S014 TOO_MANY_DATA_ELEMENTS EXTRA"),
+                     errors);
+    }
+
+    @Test
+    void testStreamedInvalidValueNotWrittenWhenThrown() throws Exception {
+        EDIStreamWriter writer = startTransaction("");
+        writer.writeStartSegment("S01");
+        writer.writeStartElement().writeElementData("TOO-LONG");
+        EDIValidationException thrown = assertThrows(EDIValidationException.class, writer::endElement);
+
+        assertEquals(EDIStreamValidationError.DATA_ELEMENT_TOO_LONG, thrown.getError());
+        assertEquals("TOO-LONG", thrown.getData().toString());
+        assertEquals("S01*", lastSegment(writer));
+    }
+
+    @Test
+    void testStreamedDelimiterRejectedImmediately() throws Exception {
+        EDIStreamWriter writer = startTransaction("");
+        writer.writeStartSegment("S01");
+        writer.writeStartElement();
+        char[] text = { 'A', '*' };
+        assertThrows(IllegalArgumentException.class, () -> writer.writeElementData("A*"));
+        assertThrows(IllegalArgumentException.class, () -> writer.writeElementData(text, 0, 2));
+        writer.writeElementData("AB").endElement();
+        writer.writeEndSegment();
+        assertEquals("S01*AB~", lastSegment(writer));
+    }
+
+    @Test
+    void testStreamedDelimiterReleased() throws Exception {
+        reportErrors();
+        EDIStreamWriter writer = factory.createEDIStreamWriter(stream);
+        writer.setControlSchema(SchemaFactory.newFactory().getControlSchema(Standards.EDIFACT, new String[] { "UNOA", "3" }));
+        writer.startInterchange();
+        writer.writeStartSegment("UNB");
+        writer.writeStartElement().writeComponent("UNOA").writeComponent("3").endElement();
+        writer.writeElement("SENDER").writeElement("RECEIVER");
+        writer.writeStartElement().writeComponent("200301").writeComponent("1430").endElement();
+        writer.writeElement("1");
+        writer.writeEndSegment();
+        writer.writeStartSegment("UNH");
+        writer.writeStartElement().writeElementData("A+B").writeElementData("'").endElement();
+        writer.writeStartElement().writeComponent("CONTRL").writeComponent("D").writeComponent("3").writeComponent("UN").endElement();
+        writer.writeEndSegment();
+        writer.flush();
+
+        assertEquals("UNB+UNOA:3+SENDER+RECEIVER+200301:1430+1'UNH+A?+B?'+CONTRL:D:3:UN'", stream.toString());
+        assertEquals(Collections.emptyList(), errors);
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "true, true", "true, false", "false, true", "false, false" })
+    void testReleaseCharacterElementWritten(boolean format, boolean streamed) throws Exception {
+        factory.setProperty(EDIOutputFactory.FORMAT_ELEMENTS, format);
+        reportErrors();
+        EDIStreamWriter writer = factory.createEDIStreamWriter(stream);
+        writer.setControlSchema(SchemaFactory.newFactory().getControlSchema(Standards.X12, new String[] { "00704" }));
+        writer.startInterchange();
+        write(writer, "ISA", "00", "          ", "00", "          ", "ZZ", "SENDER         ", "ZZ", "RECEIVER       ",
+              "200301", "1430", "^", "00704", "000000001", "0", "P", ":");
+        writer.writeStartSegment("ISX");
+        if (streamed) {
+            writer.writeStartElement().writeElementData("?").endElement();
+        } else {
+            writer.writeElement("?");
+        }
+        writer.writeEndSegment();
+        writer.flush();
+
+        assertEquals("ISX*?", stream.toString().split("~")[1]);
+        assertEquals(Collections.emptyList(), errors);
+    }
+
+    @Test
+    void testXMLStreamWriterValuesPadded() throws Exception {
+        reportErrors();
+        EDIStreamWriter writer = startTransaction("");
+        XMLStreamWriter xml = factory.createXMLStreamWriter(writer);
+        xml.setPrefix("s", EDINamespaces.SEGMENTS);
+        xml.setPrefix("e", EDINamespaces.ELEMENTS);
+        xml.setPrefix("l", EDINamespaces.LOOPS);
+        xml.writeStartElement(EDINamespaces.LOOPS, "INTERCHANGE");
+        xml.writeStartElement(EDINamespaces.SEGMENTS, "S01");
+        xml.writeStartElement(EDINamespaces.ELEMENTS, "S0101");
+        xml.writeCharacters("A");
+        xml.writeEndElement();
+        xml.writeStartElement(EDINamespaces.ELEMENTS, "S0102");
+        xml.writeCharacters("1");
+        xml.writeCharacters("2");
+        xml.writeEndElement();
+        xml.writeEndElement();
+
+        assertEquals("S01*A *0012~", lastSegment(writer));
+        assertEquals(Collections.emptyList(), errors);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+                 "true, 'S01*A *0001~'",
+                 "false, 'S01*AB*0001~'"
+    })
+    void testImplementationUsesLengthsOfVersion(boolean format, String expected) throws Exception {
+        factory.setProperty(EDIOutputFactory.FORMAT_ELEMENTS, format);
+        reportErrors();
+        EDIStreamWriter writer = startTransaction(IMPLEMENTATION);
+        write(writer, "S01", format ? "A" : "AB", "0001");
+
+        assertEquals(expected, lastSegment(writer));
+        assertEquals(Collections.emptyList(), errors);
+
+        stream.reset();
+        write(writer, "S01", "ABCDEF", "0001"); // Exceeds only the maximum of the default version
+        assertEquals("S01*ABCDEF*0001~", lastSegment(writer));
+        assertEquals(Collections.emptyList(), withoutSegmentErrors());
+    }
+
+    List<String> withoutSegmentErrors() {
+        List<String> remaining = new ArrayList<>(errors);
+        remaining.removeIf(error -> error.contains("SEGMENT_EXCEEDS_MAXIMUM_USE"));
+        return remaining;
+    }
+
+    @Test
+    void testSignWithoutDigitsNotPadded() throws Exception {
+        reportErrors();
+        EDIStreamWriter writer = startTransaction("");
+        write(writer, "S01", "AB", "-");
+
+        assertEquals("S01*AB*-~", lastSegment(writer));
+        assertEquals(Collections.singletonList("S012 DATA_ELEMENT_TOO_SHORT -"), errors);
     }
 }
