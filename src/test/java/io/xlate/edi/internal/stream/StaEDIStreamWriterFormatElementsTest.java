@@ -16,8 +16,10 @@ import javax.xml.stream.XMLStreamWriter;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import io.xlate.edi.schema.Schema;
 import io.xlate.edi.schema.SchemaFactory;
@@ -375,5 +377,70 @@ class StaEDIStreamWriterFormatElementsTest {
 
         assertEquals("S01*AB*-~", lastSegment(writer));
         assertEquals(Collections.singletonList("S012 DATA_ELEMENT_TOO_SHORT -"), errors);
+    }
+
+    @ParameterizedTest
+    @CsvSource({ "true, true", "true, false", "false, true", "false, false" })
+    void testCompletedComponentsNotValidatedAgain(boolean format, boolean streamed) throws Exception {
+        factory.setProperty(EDIOutputFactory.FORMAT_ELEMENTS, format);
+        reportErrors();
+        EDIStreamWriter writer = startTransaction("");
+        writer.writeStartSegment("S01");
+        writer.writeElement("AB").writeElement("0001");
+        writer.writeStartElement().writeComponent("AB");
+        if (streamed) {
+            writer.startComponent().writeElementData("0007").endComponent();
+        } else {
+            writer.writeComponent("0007");
+        }
+        writer.writeEndSegment(); // Without ending the element
+
+        assertEquals("S01*AB*0001*AB:0007~", lastSegment(writer));
+        assertEquals(Collections.emptyList(), errors);
+    }
+
+    static void assertInvalid(EDIStreamValidationError expected, Executable write) {
+        assertEquals(expected, assertThrows(EDIValidationException.class, write).getError());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void testStreamedElementValidatedAfterFailedElement(boolean format) throws Exception {
+        factory.setProperty(EDIOutputFactory.FORMAT_ELEMENTS, format);
+        EDIStreamWriter writer = startTransaction("");
+        writer.writeStartSegment("S01");
+        assertInvalid(EDIStreamValidationError.DATA_ELEMENT_TOO_LONG, () -> writer.writeElement("TOO-LONG"));
+        writer.endElement(); // Not validated again
+
+        writer.writeStartElement().writeElementData("1234567");
+        assertInvalid(EDIStreamValidationError.DATA_ELEMENT_TOO_LONG, writer::endElement);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void testStreamedRepeatValidatedAfterFailedElement(boolean format) throws Exception {
+        factory.setProperty(EDIOutputFactory.FORMAT_ELEMENTS, format);
+        EDIStreamWriter writer = startTransaction("");
+        writer.writeStartSegment("S01");
+        writer.writeElement("AB");
+        assertInvalid(EDIStreamValidationError.DATA_ELEMENT_TOO_LONG, () -> writer.writeElement("1234567"));
+        writer.endElement();
+
+        writer.writeRepeatElement().writeElementData("7654321");
+        assertInvalid(EDIStreamValidationError.DATA_ELEMENT_TOO_LONG, writer::endElement);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { true, false })
+    void testStreamedComponentValidatedAfterFailedComponent(boolean format) throws Exception {
+        factory.setProperty(EDIOutputFactory.FORMAT_ELEMENTS, format);
+        EDIStreamWriter writer = startTransaction("");
+        writer.writeStartSegment("S01");
+        writer.writeElement("AB").writeElement("0001").writeStartElement();
+        assertInvalid(EDIStreamValidationError.DATA_ELEMENT_TOO_LONG, () -> writer.writeComponent("TOO-LONG"));
+        writer.endComponent();
+
+        writer.startComponent().writeElementData("1234567");
+        assertInvalid(EDIStreamValidationError.DATA_ELEMENT_TOO_LONG, writer::endComponent);
     }
 }

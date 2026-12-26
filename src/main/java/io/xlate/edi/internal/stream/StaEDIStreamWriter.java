@@ -93,6 +93,10 @@ public class StaEDIStreamWriter implements EDIStreamWriter, ElementDataHandler, 
     private Schema transactionSchema;
     private Validator transactionValidator;
     private CharArraySequence dataHolder = new CharArraySequence();
+    /**
+     * Set while an element or component is written by a single method. Remains set when validation
+     * throws an exception, so that the caller may end the element without it being validated again.
+     */
     private boolean atomicElementWrite = false;
     private CharBuffer elementBuffer = CharBuffer.allocate(4096);
     private final StringBuilder formattedElement = new StringBuilder();
@@ -553,7 +557,8 @@ public class StaEDIStreamWriter implements EDIStreamWriter, ElementDataHandler, 
     @Override
     public EDIStreamWriter writeEndSegment() throws EDIStreamException {
         ensureLevelAtLeast(LEVEL_SEGMENT);
-        if (level > LEVEL_SEGMENT) {
+        if (level > LEVEL_SEGMENT && level != LEVEL_COMPOSITE) {
+            // The components of a composite are already complete
             completeElementData();
         }
         level = LEVEL_SEGMENT;
@@ -590,6 +595,7 @@ public class StaEDIStreamWriter implements EDIStreamWriter, ElementDataHandler, 
     @Override
     public EDIStreamWriter writeStartElement() throws EDIStreamException {
         ensureLevel(LEVEL_SEGMENT);
+        atomicElementWrite = false;
         level = LEVEL_ELEMENT;
         location.incrementElementPosition();
         elementBuffer.clear();
@@ -619,6 +625,7 @@ public class StaEDIStreamWriter implements EDIStreamWriter, ElementDataHandler, 
     public EDIStreamWriter writeRepeatElement() throws EDIStreamException {
         ensureLevelAtLeast(LEVEL_SEGMENT);
         writeHeldElementData();
+        atomicElementWrite = false;
 
         if (emptyElementTruncation) {
             writeRepeatRequiredSeparators();
@@ -665,6 +672,12 @@ public class StaEDIStreamWriter implements EDIStreamWriter, ElementDataHandler, 
 
     @Override
     public EDIStreamWriter startComponent() throws EDIStreamException {
+        atomicElementWrite = false;
+        beginComponent();
+        return this;
+    }
+
+    private void beginComponent() throws EDIStreamException {
         ensureLevelBetween(LEVEL_ELEMENT, LEVEL_COMPOSITE);
         ensureFalse(state == State.ELEMENT_DATA_BINARY);
         writeHeldElementData();
@@ -682,7 +695,6 @@ public class StaEDIStreamWriter implements EDIStreamWriter, ElementDataHandler, 
         location.incrementComponentPosition();
         elementBuffer.clear();
         elementLength = 0;
-        return this;
     }
 
     @Override
@@ -705,8 +717,8 @@ public class StaEDIStreamWriter implements EDIStreamWriter, ElementDataHandler, 
 
     @Override
     public EDIStreamWriter writeElement(CharSequence text) throws EDIStreamException {
-        atomicElementWrite = true;
         writeStartElement();
+        atomicElementWrite = true;
         writeValidatedElement(text);
         endElement();
         atomicElementWrite = false;
@@ -715,8 +727,8 @@ public class StaEDIStreamWriter implements EDIStreamWriter, ElementDataHandler, 
 
     @Override
     public EDIStreamWriter writeElement(char[] text, int start, int end) throws EDIStreamException {
-        atomicElementWrite = true;
         writeStartElement();
+        atomicElementWrite = true;
         dataHolder.set(text, start, end - start);
         writeValidatedElement(dataHolder);
         endElement();
@@ -726,8 +738,8 @@ public class StaEDIStreamWriter implements EDIStreamWriter, ElementDataHandler, 
 
     @Override
     public EDIStreamWriter writeEmptyElement() throws EDIStreamException {
-        atomicElementWrite = true;
         writeStartElement();
+        atomicElementWrite = true;
         // Ignore possibly-formatted value
         updateDialect(validateElement(dataHolder::clear, dataHolder));
         endElement();
@@ -738,7 +750,7 @@ public class StaEDIStreamWriter implements EDIStreamWriter, ElementDataHandler, 
     @Override
     public EDIStreamWriter writeComponent(CharSequence text) throws EDIStreamException {
         atomicElementWrite = true;
-        startComponent();
+        beginComponent();
         writeValidatedElement(text);
         endComponent();
         atomicElementWrite = false;
@@ -748,7 +760,7 @@ public class StaEDIStreamWriter implements EDIStreamWriter, ElementDataHandler, 
     @Override
     public EDIStreamWriter writeComponent(char[] text, int start, int end) throws EDIStreamException {
         atomicElementWrite = true;
-        startComponent();
+        beginComponent();
         dataHolder.set(text, start, end - start);
         writeValidatedElement(dataHolder);
         endComponent();
@@ -759,7 +771,7 @@ public class StaEDIStreamWriter implements EDIStreamWriter, ElementDataHandler, 
     @Override
     public EDIStreamWriter writeEmptyComponent() throws EDIStreamException {
         atomicElementWrite = true;
-        startComponent();
+        beginComponent();
         // Ignore possibly-formatted value
         updateDialect(validateElement(dataHolder::clear, dataHolder));
         endComponent();
